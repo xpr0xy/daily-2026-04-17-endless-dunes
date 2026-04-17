@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>Endless Dunes — Procedural Desert Landscape</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{background:#0a0808;overflow:hidden;font-family:'Courier New',monospace;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas#main{display:block;width:100vw;height:100vh;image-rendering:auto}
+
+/* HUD */
+#hud{position:fixed;bottom:0;left:0;right:0;padding:12px;display:flex;align-items:flex-end;gap:12px;pointer-events:none;z-index:10}
+#controls{pointer-events:auto;flex:1;max-width:400px;display:flex;flex-direction:column;gap:8px}
+.label{font-size:10px;letter-spacing:2px;color:rgba(255,255,255,0.5);text-transform:uppercase}
+.label-val{color:rgba(255,255,255,0.7);font-size:12px;min-width:80px;text-align:right}
+.slider-row{display:flex;align-items:center;gap:8px}
+input[type=range]{-webkit-appearance:none;appearance:none;flex:1;height:44px;background:transparent;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:2px;background:rgba(255,255,255,0.15);border-radius:1px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,0.9);margin-top:-13px;box-shadow:0 0 8px rgba(255,255,255,0.3)}
+input[type=range]:active::-webkit-slider-thumb{transform:scale(0.95);box-shadow:0 0 12px rgba(255,255,255,0.5)}
+input[type=range]::-moz-range-track{height:2px;background:rgba(255,255,255,0.15);border-radius:1px;border:none}
+input[type=range]::-moz-range-thumb{width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,0.9);border:none;box-shadow:0 0 8px rgba(255,255,255,0.3)}
+#status-led{display:inline-block;width:6px;height:6px;border-radius:50%;background:#00ff00;box-shadow:0 0 4px #00ff00}
+#status{display:flex;align-items:center;gap:6px}
+#fps-counter{position:fixed;top:8px;right:8px;font-size:10px;letter-spacing:1px;color:rgba(255,255,255,0.35);z-index:10}
+@media(prefers-reduced-motion:reduce){#status-led{animation-duration:0.01ms!important}}
+@media(max-width:600px){#hud{flex-direction:column;align-items:stretch;gap:4px;padding:8px}#controls{max-width:100%}}
+</style>
+</head>
+<body>
+<canvas id="main"></canvas>
+
+<div id="fps-counter">-- fps</div>
+
+<div id="hud">
+  <div id="controls">
+    <div class="slider-row">
+      <span class="label">time</span>
+      <input type="range" id="timeSlider" min="0" max="1000" value="500" step="1" aria-label="Time of day">
+      <span class="label-val" id="timeVal">12:00</span>
+    </div>
+    <div class="slider-row">
+      <span class="label">wind</span>
+      <input type="range" id="windSlider" min="0" max="1000" value="300" step="1" aria-label="Wind strength">
+      <span class="label-val" id="windVal">0.30</span>
+    </div>
+    <div id="status">
+      <span id="status-led"></span>
+      <span class="label">Endless Dunes</span>
+    </div>
+  </div>
+</div>
+<canvas id="overlay" style="position:fixed;inset:0;pointer-events:none;z-index:5"></canvas>
+
+<script>
+'use strict';
+
+/*
+ * Endless Dunes — Procedural Desert Landscape
+ * Pure Canvas 2D. Layered sine-wave dunes with atmospheric perspective,
+ * dynamic sun position, wind-driven parallax scroll, and dawn/dusk palettes.
+ *
+ * Concept: Each dune layer is a superposition of 4 sine waves at different
+ * frequencies and phases. The camera drifts right continuously; wind speed
+ * controls the scroll rate. The time-of-day slider shifts sky gradients,
+ * sun altitude, sand temperatures, and star visibility.
+ *
+ * No libraries. Zero dependencies. ~300 lines.
+ */
+
+const canvas = document.getElementById('main');
+const ctx = canvas.getContext('2d');
+const oCanvas = document.getElementById('overlay');
+const oCtx = oCanvas.getContext('2d');
+
+const dpr = Math.min(window.devicePixelRatio, 2);
+let W, H;
+
+function resize(){
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  oCanvas.width = W * dpr;
+  oCanvas.height = H * dpr;
+  oCanvas.style.width = W + 'px';
+  oCanvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  oCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+/* ---- Controls ---- */
+const timeSlider = document.getElementById('timeSlider');
+const windSlider = document.getElementById('windSlider');
+const timeVal = document.getElementById('timeVal');
+const windVal = document.getElementById('windVal');
+const fpsCounter = document.getElementById('fps-counter');
+
+function formatTime(t){
+  const h = Math.floor(t * 24) % 24;
+  const m = Math.floor((t * 24 * 60) % 60);
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+}
+timeSlider.addEventListener('input', ()=> timeVal.textContent = formatTime(timeSlider.value/1000));
+windSlider.addEventListener('input', ()=> windVal.textContent = (windSlider.value/1000).toFixed(2));
+timeVal.textContent = formatTime(0.5);
+windVal.textContent = '0.30';
+
+function lerp(a,b,t){ return a + (b-a)*t; }
+function clamp(v,lo,hi){ return v < lo ? lo : v > hi ? hi : v; }
+
+/* ---- Dune model ---- */
+// Each layer has base Y (0-1 normalized), 4 sine components with different freq/amp/phase,
+// and a depth-dependent color that shifts toward atmospheric blue.
+
+const NUM_LAYERS = 6;
+
+function getLayerParams(i){
+  return {
+    // base height (higher = more visible, lower = further back)
+    baseY: 0.42 + i * 0.075,
+    // amplitudes for 4 frequency components
+    amps: [0.030 + i*0.012, 0.018 + i*0.008, 0.008 + i*0.004, 0.004 + i*0.002],
+    // frequencies
+    freqs: [0.0025 + i*0.0008, 0.006 + i*0.002, 0.012 + i*0.003, 0.025 + i*0.005],
+    // phases (fixed offsets)
+    phases: [i * 1.37 + 0.5, i * 2.17 + 1.1, i * 3.47 + 2.3, i * 4.7 + 0.8],
+    // color: depth (0=back) → warm → cool atmospheric shift
+    depth: i / (NUM_LAYERS - 1), // 0 = far back, 1 = front
+    // parallax speed (far layers move slower)
+    parallax: 0.3 + i * 0.15,
+  };
+}
+
+// Pre-compute layer params
+const layers = [];
+for(let i = 0; i < NUM_LAYERS; i++) layers.push(getLayerParams(i));
+
+/* ---- Time of day color palette ---- */
+function getPalette(tod){
+  // tod: 0 = midnight, 0.25 = 6am, 0.5 = noon, 0.75 = 9pm-ish cycle ends at 1.0
+  // We use a symmetric cycle: 0 → midnight, 0.25 → dawn, 0.5 → noon, 0.75 → dusk, 1 → midnight
+  const sinPhase = Math.sin(tod * Math.PI * 2 - Math.PI / 2); // -1 at midnight, 1 at noon
+  
+  // Sun altitude (0-1, 0=horizon, 1=zenith)
+  const sunAlt = sinPhase * 0.5 + 0.5; // 0 at midnight, 1 at noon
+  
+  // Dawn/dusk warmth factor (peaks at transitions)
+  const dawn = Math.max(0, 1 - Math.abs(tod - 0.25) * 8);
+  const dusk = Math.max(0, 1 - Math.abs(tod - 0.75) * 8);
+  const warmth = Math.max(dawn, dusk);
+  
+  // Nightness
+  const night = Math.max(0, 1 - sunAlt * 2.5);
+  
+  // Sky gradient: top and bottom colors
+  let skyTop, skyBot;
+  
+  if(sunAlt > 0.6){ // Full day
+    skyTop = [80, 140, 210];
+    skyBot = [170, 210, 240];
+  } else if(sunAlt > 0.2){ // Low sun
+    const t = (sunAlt - 0.2) / 0.4;
+    skyTop = [lerp(120, 80, t), lerp(80, 140, t), lerp(120, 210, t)];
+    skyBot = [lerp(220, 170, t), lerp(160, 210, t), lerp(80, 240, t)];
+  } else { // Transition / night
+    const t = sunAlt / 0.2;
+    skyTop = [lerp(15, 120, t), lerp(10, 80, t), lerp(40, 120, t)];
+    skyBot = [lerp(30, 220, t), lerp(20, 160, t), lerp(50, 80, t)];
+  }
+  
+  // Warmth push on skyBot during dawn/dusk
+  if(warmth > 0){
+    skyBot[0] = clamp(skyBot[0] * (1 + warmth * 0.3), 0, 255);
+    skyBot[1] = clamp(skyBot[1] * (1 - warmth * 0.1), 0, 255);
+    skyBot[2] = clamp(skyBot[2] * (1 - warmth * 0.2), 0, 255);
+  }
+  
+  // Sun color
+  const sunR = clamp(lerp(255, 200, warmth) * (0.9 + sunAlt * 0.1), 0, 255);
+  const sunG = clamp(lerp(160, 230, warmth) * (0.8 + sunAlt * 0.2), 0, 255);
+  const sunB = clamp(lerp(60, 180, sunAlt), 0, 255);
+  
+  // Sand color per layer
+  const sandColors = [];
+  for(let i = 0; i < NUM_LAYERS; i++){
+    const d = layers[i].depth;
+    // Front layers: warm sand [195, 165, 120]
+    // Back layers: cooler, more atmospheric [160, 150, 155]
+    let r = lerp(155, 200, d);
+    let g = lerp(145, 170, d);
+    let b = lerp(148, 125, d);
+    
+    // Day brightness
+    r *= 0.25 + sunAlt * 0.8;
+    g *= 0.25 + sunAlt * 0.8;
+    b *= 0.25 + sunAlt * 0.8;
+    
+    // Dawn/dusk warm tint
+    if(warmth > 0){
+      r = clamp(r * (1 + warmth * 0.2), 0, 255);
+      b = clamp(b * (1 - warmth * 0.15), 0, 255);
+    }
+    
+    // Night: shift to blue-gray
+    if(night > 0){
+      const nf = night * 0.6;
+      r = lerp(r, r * 0.25, nf);
+      g = lerp(g, g * 0.30, nf);
+      b = lerp(b, lerp(b, b * 0.4 + 18, night), nf);
+    }
+    
+    sandColors.push([clamp(r,0,255), clamp(g,0,255), clamp(b,0,255)]);
+  }
+  
+  // Sun screen Y position
+  const sunY = 0.5 + sinPhase * 0.4;
+  
+  return { skyTop, skyBot, sandColors, sunColor: [clamp(sunR,0,255),clamp(sunG,0,255),clamp(sunB,0,255)], sunY: clamp(sunY,0,1), night, warmth, sunAlt, tod };
+}
+
+/* ---- Stars ---- */
+const NUM_STARS = 180;
+const starData = [];
+for(let i = 0; i < NUM_STARS; i++){
+  starData.push({
+    x: Math.random(),
+    y: Math.random() * 0.4, // stars in upper 40% of sky
+    size: Math.random() * 1.2 + 0.3,
+    phase: Math.random() * Math.PI * 2,
+    speed: Math.random() * 2 + 1
+  });
+}
+
+/* ---- Sand grain texture (pre-computed canvas) ---- */
+const texScale = 3;
+const texCanvas = document.createElement('canvas');
+texCanvas.width = 128; texCanvas.height = 128;
+const texCtx = texCanvas.getContext('2d');
+// Subtle noise
+const texImageData = texCtx.createImageData(128, 128);
+for(let i = 0; i < texImageData.data.length; i += 4){
+  const v = Math.random() * 30 + 113;
+  texImageData.data[i] = v;
+  texImageData.data[i+1] = v;
+  texImageData.data[i+2] = v;
+  texImageData.data[i+3] = 8;
+}
+texCtx.putImageData(texImageData, 0, 0);
+
+/* ---- Render ---- */
+let scrollOffset = 0;
+let frameCount = 0;
+let lastFpsTime = performance.now();
+const startTime = performance.now() / 1000;
+
+function drawSky(palette){
+  const { skyTop, skyBot } = palette;
+  const grad = ctx.createLinearGradient(0, 0, 0, H * 0.7);
+  grad.addColorStop(0, `rgb(${skyTop[0]},${skyTop[1]},${skyTop[2]})`);
+  grad.addColorStop(1, `rgb(${skyBot[0]},${skyBot[1]},${skyBot[2]})`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawStars(palette, time){
+  const { night } = palette;
+  if(night < 0.2) return;
+  const alpha = (night - 0.2) / 0.8;
+  for(const s of starData){
+    const twinkle = Math.sin(time * s.speed + s.phase) * 0.3 + 0.7;
+    ctx.fillStyle = `rgba(255,255,245,${alpha * twinkle * 0.8})`;
+    ctx.fillRect(s.x * W, s.y * H, s.size, s.size);
+  }
+}
+
+function drawSun(palette){
+  const { sunColor, sunY, sunAlt } = palette;
+  if(sunAlt < 0.05) return;
+  
+  const sunX = W * 0.5;
+  const sunSY = sunY * H;
+  
+  // Glow
+  const glowR = H * 0.18;
+  const glow = ctx.createRadialGradient(sunX, sunSY, 0, sunX, sunSY, glowR);
+  glow.addColorStop(0, `rgba(${sunColor[0]},${sunColor[1]},${sunColor[2]},0.5)`);
+  glow.addColorStop(0.15, `rgba(${sunColor[0]},${sunColor[1]},${sunColor[2]},0.2)`);
+  glow.addColorStop(0.5, `rgba(${sunColor[0]},${sunColor[1]},${sunColor[2]},0.05)`);
+  glow.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+  
+  // Disk
+  const disk = ctx.createRadialGradient(sunX, sunSY, 0, sunX, sunSY, 18);
+  disk.addColorStop(0, 'rgba(255,255,245,1)');
+  disk.addColorStop(0.6, `rgba(${sunColor[0]},${sunColor[1]},${sunColor[2]},0.9)`);
+  disk.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = disk;
+  ctx.beginPath();
+  ctx.arc(sunX, sunSY, 18, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function duneYAtX(x, layerIdx, scroll, wind){
+  const lp = layers[layerIdx];
+  let y = lp.baseY;
+  for(let j = 0; j < 4; j++){
+    const phase = lp.phases[j] + scroll * lp.freqs[j] + wind * lp.freqs[j] * 10;
+    y += Math.sin(x * lp.freqs[j] + phase) * lp.amps[j];
+  }
+  return y * H;
+}
+
+function fillDune(layerIdx, scroll, wind, sandColor, sunAlt){
+  const lp = layers[layerIdx];
+  
+  ctx.beginPath();
+  ctx.moveTo(-5, H + 10);
+  
+  const step = 3;
+  for(let x = -5; x <= W + 5; x += step){
+    ctx.lineTo(x, duneYAtX(x, layerIdx, scroll, wind));
+  }
+  ctx.lineTo(W + 5, H + 10);
+  ctx.closePath();
+  
+  // Gradient fill: slightly lighter at top (dune crest)
+  const grad = ctx.createLinearGradient(0, (lp.baseY - lp.amps[0]) * H, 0, H);
+  grad.addColorStop(0, `rgb(${clamp(sandColor[0]+15,0,255)},${clamp(sandColor[1]+12,0,255)},${clamp(sandColor[2]+10,0,255)})`);
+  grad.addColorStop(0.3, `rgb(${sandColor[0]},${sandColor[1]},${sandColor[2]})`);
+  grad.addColorStop(1, `rgb(${clamp(sandColor[0]-25,0,255)},${clamp(sandColor[1]-20,0,255)},${clamp(sandColor[2]-15,0,255)})`);
+  ctx.fillStyle = grad;
+  ctx.fill();
+  
+  // Highlight the crest if there's light
+  if(sunAlt > 0.1){
+    ctx.beginPath();
+    for(let x = -5; x <= W + 5; x += step){
+      const y = duneYAtX(x, layerIdx, scroll, wind);
+      if(x === -5) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = `rgba(255,230,160,${0.06 + sunAlt * 0.06})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  
+  // Sand grain texture overlay (subtle)
+  ctx.save();
+  ctx.clip();
+  ctx.globalAlpha = 0.04;
+  const pat = ctx.createPattern(texCanvas, 'repeat');
+  ctx.fillStyle = pat;
+  ctx.fillRect(-5, (lp.baseY - lp.amps[0]) * H, W + 10, H - (lp.baseY - lp.amps[0]) * H);
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+function drawOverlay(palette){
+  oCtx.clearRect(0, 0, W, H);
+  
+  // Atmospheric haze on distant layers
+  const { skyBot, night } = palette;
+  const hazeAlpha = 0.12 + night * 0.05;
+  const hazeGrad = oCtx.createLinearGradient(0, H * 0.5, 0, H * 0.85);
+  hazeGrad.addColorStop(0, `rgba(${skyBot[0]},${skyBot[1]},${skyBot[2]},${hazeAlpha})`);
+  hazeGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  oCtx.fillStyle = hazeGrad;
+  oCtx.fillRect(0, 0, W, H);
+  
+  // Vignette
+  const vigGrad = oCtx.createRadialGradient(W/2, H/2, W * 0.25, W/2, H/2, W * 0.75);
+  vigGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  vigGrad.addColorStop(1, 'rgba(0,0,0,0.4)');
+  oCtx.fillStyle = vigGrad;
+  oCtx.fillRect(0, 0, W, H);
+  
+  // Scanlines
+  oCtx.fillStyle = 'rgba(0,0,0,0.025)';
+  for(let y = 0; y < H; y += 4){
+    oCtx.fillRect(0, y, W, 1);
+  }
+}
+
+function render(){
+  const time = (performance.now() / 1000) - startTime;
+  const tod = timeSlider.value / 1000;
+  const wind = windSlider.value / 1000;
+  
+  // Scroll: wind drives continuous parallax
+  scrollOffset += wind * 0.6;
+  
+  const palette = getPalette(tod);
+  
+  // Sky
+  drawSky(palette);
+  drawStars(palette, time);
+  drawSun(palette);
+  
+  // Dunes back to front
+  for(let i = 0; i < NUM_LAYERS; i++){
+    const scroll = scrollOffset * layers[i].parallax;
+    fillDune(i, scroll, wind, palette.sandColors[i], palette.sunAlt);
+  }
+  
+  // Overlay effects (haze, vignette, scanlines)
+  drawOverlay(palette);
+  
+  // FPS
+  frameCount++;
+  const now = performance.now();
+  if(now - lastFpsTime >= 1000){
+    fpsCounter.textContent = `${frameCount} fps`;
+    frameCount = 0;
+    lastFpsTime = now;
+  }
+  
+  requestAnimationFrame(render);
+}
+
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
